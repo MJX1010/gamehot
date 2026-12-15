@@ -9,6 +9,8 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle } from "@aihot/backend/editorial/analyze";
 import { CAPABILITIES, type Capability } from "@aihot/backend/editorial/models";
 import { stopBoss } from "@aihot/backend/jobs/queue";
+import { chatJson } from "@aihot/backend/providers/llm";
+import { z } from "zod";
 
 // Nothing chosen per step: every capability falls back to the `default` model (a step the site
 // gives a model of its own is sent back to it by its environment variable).
@@ -54,4 +56,36 @@ test("one model runs the prefilter, both scores, the writing and the structure",
   assert.ok(seen.every((r) => r.model === "one-model"), "every request names the configured model");
   const services = await sql<{ service: string }[]>`SELECT DISTINCT service FROM receipts WHERE subject LIKE ${`article:${articleId}%`}`;
   assert.deepEqual(services.map((s) => s.service), ["llm"]);
+});
+
+test("switching the default model to Messages sends a new request instead of reusing the OpenAI receipt", async t => {
+  const paths: string[] = [];
+  const gateway = await stub((_hit, req) => {
+    paths.push(req.url);
+    return req.url.endsWith("/messages")
+      ? { content: [{ type: "text", text: '{"protocol":"anthropic"}' }], stop_reason: "end_turn" }
+      : { choices: [{ message: { content: '{"protocol":"openai"}' } }] };
+  });
+  t.after(() => gateway.close());
+  const oldUrl = process.env.LLM_BASE_URL;
+  const oldFormat = process.env.LLM_API_FORMAT;
+  t.after(() => {
+    if (oldUrl === undefined) delete process.env.LLM_BASE_URL;
+    else process.env.LLM_BASE_URL = oldUrl;
+    if (oldFormat === undefined) delete process.env.LLM_API_FORMAT;
+    else process.env.LLM_API_FORMAT = oldFormat;
+  });
+  process.env.LLM_BASE_URL = `${gateway.url}/v1`;
+  const opts = {
+    model: "default", purpose: "test-protocol", subject: `test-protocol:${T}`, promptVersion: "v1",
+    system: "", user: "Return the protocol name", schema: z.object({ protocol: z.string() }),
+  };
+  process.env.LLM_API_FORMAT = "openai";
+  const openai = await chatJson(opts);
+  process.env.LLM_API_FORMAT = "anthropic";
+  const anthropic = await chatJson(opts);
+  assert.equal(openai.data.protocol, "openai");
+  assert.equal(anthropic.data.protocol, "anthropic");
+  assert.notEqual(openai.receiptId, anthropic.receiptId);
+  assert.deepEqual(paths, ["/v1/chat/completions", "/v1/messages"]);
 });
