@@ -55,6 +55,8 @@ docker compose up -d --build
 
 打开 <http://localhost:3000>。后台在 `/admin`，管理员密码在 `.env` 的 `ADMIN_PASSWORD`。首次导入大约半小时处理完。
 
+Windows 上配置好 `.env` 后，双击 [start-gamehot.cmd](start-gamehot.cmd) 启动。脚本按需启动 Docker Desktop，等待 API 和工作进程就绪，再检查站点健康状态并显示访问地址。升级旧部署前先核对端口占用，网页现由 API 服务提供。
+
 更多部署说明见 [docs/deploy.md](docs/deploy.md)。
 
 ## 本仓库改了什么
