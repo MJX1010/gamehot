@@ -1,30 +1,6 @@
-// Admin API (/api/admin/*): what each back-office endpoint returns, shared by the api's admin
-// functions and the admin pages. Only administrators reach it; it changes with the admin UI and is
-// never a public contract. Rows mirror their SQL columns (snake_case); timestamps are ISO strings.
-import { ADMIN } from "@aihot/site";
-
-/** Where signing in leads when the visitor was not headed anywhere: the admin pages, on a site that has them. */
-export const SIGN_IN_HOME = ADMIN ? "/admin" : "/";
-
-/**
- * A path on this site to go to after signing in; anything else (other hosts, protocol-relative, schemes) is
- * SIGN_IN_HOME. So is a path too long for a Location header: a reverse proxy's default response header buffer
- * is a few kilobytes, and an overflowing response is an error page.
- */
-export function safeReturn(target: string): string {
-  try {
-    // A proxy's login redirect may pass the whole original URL; only its path and query count.
-    const path = /^https?:\/\//i.test(target) ? ((u) => `${u.pathname}${u.search}`)(new URL(target)) : target;
-    // The URL parser drops tabs and newlines and reads a backslash as a slash, as browsers do.
-    const u = new URL(path, "http://return.invalid");
-    const kept = `${u.pathname}${u.search}`;
-    // Check what is returned, not only what came in: resolved dot segments can leave "//" in front.
-    const here = (p: string) => new URL(p, "http://return.invalid").host === "return.invalid";
-    return path.startsWith("/") && here(path) && here(kept) && kept.length <= 2000 ? kept : SIGN_IN_HOME;
-  } catch {
-    return SIGN_IN_HOME;
-  }
-}
+// Shared operational types for backend admin/ops functions (sources, content, feedback, runs,
+// settings, models, selectbench) and JSON timestamp helpers. Never a public HTTP contract.
+// Rows mirror their SQL columns (snake_case); timestamps are ISO strings.
 
 declare const iso: unique symbol;
 
@@ -37,12 +13,6 @@ export type Timestamp = string & { readonly [iso]: true };
  * the pages read `AdminX`.
  */
 export type BeforeJson<T> = T extends Timestamp ? string | Date : T extends readonly (infer U)[] ? BeforeJson<U>[] : T extends object ? { [K in keyof T]: BeforeJson<T[K]> } : T;
-
-export interface AdminMe {
-  name: string;
-  csrf: string;
-  dev: boolean;
-}
 
 export interface AdminPresentationRefresh {
   revision: number;
@@ -61,9 +31,6 @@ export interface AdminRerun {
   preview?: boolean;
   version?: string;
 }
-
-/** Items waiting for the admin, shown on the navigation. */
-export type AdminNavCounts = Partial<Record<"feedback" | "sources" | "runs", number>>;
 
 /** One manual change (audit_log), as a history list shows it. */
 export interface AdminAuditEntry {
@@ -90,14 +57,6 @@ export interface AdminAudit {
 /** Ordinary collectors may replace one another while retaining a source's identity and history. */
 export const REPLACEABLE_SOURCE_KINDS = ["rss", "web_list", "json_list"] as const;
 export type ReplaceableSourceKind = typeof REPLACEABLE_SOURCE_KINDS[number];
-
-export interface AdminSourceUpdate {
-  patch: Partial<Pick<AdminSource, "name" | "enabled" | "interval_minutes" | "tier" | "selection_class" | "participation_mode" | "signal_group_id" | "first_party" | "owner_entity_id" | "site_fulltext" | "syndicate_fulltext" | "tags" | "uses">> & (
-    { kind?: never; config?: Record<string, unknown> } | { kind: ReplaceableSourceKind; config: Record<string, unknown> }
-  );
-  version: string;
-  reason?: string;
-}
 
 export interface AdminSourceRow {
   id: string;
@@ -134,7 +93,6 @@ export interface AdminSource {
   kind: string;
   config: Record<string, unknown>;
   tags: string[];
-  first_party: boolean;
   owner_entity_id: string | null;
   tier: string;
   /** A class of the industry pack's selection rules (industry/selection.ts): raises the tier's threshold. */
@@ -199,10 +157,6 @@ export interface AdminContentRow {
   score: number | null;
 }
 
-export interface AdminContentSearch {
-  rows: AdminContentRow[];
-}
-
 /** The publications row of an item, as the publish step wrote it. */
 export interface AdminPublication {
   article_id: string;
@@ -231,6 +185,8 @@ export interface AdminPublication {
   selected_ready_at: Timestamp | null;
   visible_after: Timestamp | null;
   body_mode: string;
+  suppress_original: boolean;
+  stripped_images?: string[];
   syndicate: boolean;
   indexable: boolean;
   seo_indexed_at: Timestamp | null;
@@ -257,7 +213,7 @@ export interface AdminContentChain {
   }>;
   publication: AdminPublication | null;
   override: { fields: Record<string, unknown>; visibility: string | null; reason: string | null; version: number; updated_by: string; updated_at: Timestamp } | null;
-  ledger: Array<{ seq: number; op: string; visible_at: Timestamp; changed_at: Timestamp }>;
+  ledger: Array<{ seq: number; op: string; changed_at: Timestamp }>;
   membership: Array<{ fact_id: number; role: string; manual: boolean; fact_public_id: string; fact_title: string; story_id: number | null; story_public_id: string | null; story_title: string | null }>;
   decisions: Array<{ verdict: string; fact_id: number | null; story_id: number | null; receipt_id: number | null; candidates: unknown; created_at: Timestamp }>;
   deliveries: Array<{ target_key: string; dedupe_key: string; status: string; attempts: number; response: string | null; created_at: Timestamp; sent_at: Timestamp | null }>;
@@ -386,6 +342,7 @@ export interface AdminSettings {
 
 export interface AdminModelUsage {
   purpose: string;
+  service: string;
   model: string | null;
   promptVersion: string | null;
   calls: number;
@@ -405,7 +362,7 @@ export interface AdminModels {
   days: number;
   capabilities: Array<{ key: string; label: string; env: string; defaultModel: string; vision: boolean; current: { model: string; source: "admin" | "env" | "default"; invalid?: string }; fallback: { model: string; primaryPaused: boolean; backupPaused: boolean; nextProbeAt: string | null } | null; usage: AdminModelUsage[] }>;
   choices: Array<{ key: string; service: string; vision: boolean }>;
-  history: Array<{ at: Timestamp; actor: string; subject: string; reason: string | null; before: { model: string; source: string } | null; after: { model: string; source: string } | null }>;
+  history: Array<{ id: number; at: Timestamp; actor: string; subject: string; reason: string | null; before: { model: string; source: string } | null; after: { model: string; source: string } | null }>;
   benches: Array<{ id: string; label: string; sample_size: number; prompt_version: string | null; models: string[]; created_at: Timestamp }>;
 }
 

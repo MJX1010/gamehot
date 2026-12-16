@@ -21,5 +21,30 @@ export function usePageTransition() {
   useLayoutEffect(() => {
     document.documentElement.dataset.vt = !isPhone() ? "none" : goingBack ? "back" : type === "POP" ? "none" : "push";
     goingBack = false;
+
+    // The router can start a second transition for a browser history traversal.
+    // Skip it before WebKit captures the restored list. By the next layout effect
+    // the browser can already have crashed while capturing a long page.
+    if (!("activeViewTransition" in document)) return;
+    let frame = 0;
+    const onHistory = () => {
+      cancelAnimationFrame(frame);
+      if (goingBack) return;
+      const previous = document.activeViewTransition;
+      // A blocked or same-document history change may never commit a new key.
+      // Only watch the initial render frames, never a later theme or link transition.
+      let framesLeft = 8;
+      const skipSnapshot = () => {
+        const current = document.activeViewTransition;
+        if (current && current !== previous) current.skipTransition();
+        else if (--framesLeft > 0) frame = requestAnimationFrame(skipSnapshot);
+      };
+      frame = requestAnimationFrame(skipSnapshot);
+    };
+    window.addEventListener("popstate", onHistory);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("popstate", onHistory);
+    };
   }, [key]);
 }

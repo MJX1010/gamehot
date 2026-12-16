@@ -105,6 +105,76 @@
       "definition": "英雄联盟、Valorant 等 Riot 产品与电竞赛事生态。"
     },
     {
+      "slug": "take2",
+      "name": "Take-Two / Rockstar",
+      "group": "company",
+      "entityId": "take2",
+      "definition": "Take-Two 与 Rockstar 的游戏、工作室和发行动态。"
+    },
+    {
+      "slug": "ea",
+      "name": "Electronic Arts",
+      "group": "company",
+      "entityId": "ea",
+      "definition": "EA 及旗下工作室的作品、服务和运营动态。"
+    },
+    {
+      "slug": "ubisoft",
+      "name": "Ubisoft",
+      "group": "company",
+      "entityId": "ubisoft",
+      "definition": "育碧的游戏发行、开发进展与工作室动态。"
+    },
+    {
+      "slug": "squareenix",
+      "name": "Square Enix",
+      "group": "company",
+      "entityId": "squareenix",
+      "definition": "Square Enix 的游戏制作、发行和系列作品。"
+    },
+    {
+      "slug": "capcom",
+      "name": "Capcom",
+      "group": "company",
+      "entityId": "capcom",
+      "definition": "卡普空的游戏系列、新作与版本更新。"
+    },
+    {
+      "slug": "sega",
+      "name": "SEGA",
+      "group": "company",
+      "entityId": "sega",
+      "definition": "世嘉的游戏项目、发行和公司动态。"
+    },
+    {
+      "slug": "bandainamco",
+      "name": "Bandai Namco",
+      "group": "company",
+      "entityId": "bandainamco",
+      "definition": "万代南梦宫的作品、改编项目和发行消息。"
+    },
+    {
+      "slug": "krafton",
+      "name": "Krafton",
+      "group": "company",
+      "entityId": "krafton",
+      "definition": "Krafton 与旗下游戏的开发及运营动态。"
+    },
+    {
+      "slug": "blizzard",
+      "name": "Blizzard",
+      "group": "company",
+      "entityId": "blizzard",
+      "definition": "暴雪的游戏更新、服务和社区活动。"
+    },
+    {
+      "slug": "roblox",
+      "name": "Roblox",
+      "group": "company",
+      "entityId": "roblox",
+      "definition": "Roblox 平台、创作工具和开发者生态。"
+    },
+    {
       "slug": "tools-engines",
       "name": "引擎与工具",
       "group": "field",
