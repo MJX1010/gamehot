@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -123,6 +123,19 @@ function accuracyTests() {
     }
   });
 
+  test("invalid disk index releases its reader and leaves the original file intact", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aihot-search-invalid-"));
+    try {
+      const file = path.join(dir, "current.sqlite");
+      writeFileSync(file, "invalid");
+      assert.throws(() => openCorpusFromDiskForTest(file), /failed to open disk search index/);
+      assert.deepEqual(readdirSync(dir), ["current.sqlite"]);
+      assert.equal(readFileSync(file, "utf8"), "invalid");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("atomic disk swap lets an existing read-only reader finish safely while new readers see the updated snapshot", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "aihot-search-swap-"));
     try {
@@ -130,13 +143,15 @@ function accuracyTests() {
       const nextPath = path.join(dir, ".build.next.sqlite");
       const v1Rows = [pub("v1", "初始文章 alpha")];
       const built1 = await createCorpusFromRowsForTest(1, v1Rows, v1Rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "1" })), [], [], { diskPath: activePath });
-      const v2Rows = [pub("v2", "更新文章 beta")];
-      const built2 = await createCorpusFromRowsForTest(1, v2Rows, v2Rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "2" })), [], [], { diskPath: nextPath });
-      built2.close();
-      renameSync(nextPath, activePath);
-      // The already-open read-only descriptor still serves v1 cleanly across POSIX rename.
-      assert.deepEqual((await built1.pool({ ...browse, terms: ["alpha"] })).ids, ["v1"]);
-      built1.close();
+      try {
+        const v2Rows = [pub("v2", "更新文章 beta")];
+        const built2 = await createCorpusFromRowsForTest(1, v2Rows, v2Rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "2" })), [], [], { diskPath: nextPath });
+        built2.close();
+        renameSync(nextPath, activePath);
+        assert.deepEqual((await built1.pool({ ...browse, terms: ["alpha"] })).ids, ["v1"]);
+      } finally {
+        built1.close();
+      }
       // A newly opened reader sees v2 immediately.
       const reader2 = openCorpusFromDiskForTest(activePath);
       try {
@@ -145,6 +160,7 @@ function accuracyTests() {
       } finally {
         reader2.close();
       }
+      assert.deepEqual(readdirSync(dir), ["current.sqlite"], "reader snapshots must be released");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

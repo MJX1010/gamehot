@@ -5,7 +5,7 @@
 // the OS page cache, pre-filter visibility/window/category in compact per-slot typed arrays before
 // batched SQLite reads, and yield to the event loop on large scans so health checks stay responsive.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
@@ -223,7 +223,7 @@ function prepareQueries(db: DatabaseSync) {
 
 interface IndexSnapshot {
   db: DatabaseSync; stmts: ReturnType<typeof prepareQueries>; filePath: string | null; fileIno: number | null;
-  refCount: number; closing: boolean; docNextSlot: number; docWords: number;
+  readerPath?: string; refCount: number; closing: boolean; docNextSlot: number; docWords: number;
   snap: string; windowSince: Date; builtAtMs: number;
   pubCount: number; pubXor: bigint; pubMaxAt: Date; pubMaxIso: string;
   recentPubSigs: Map<string, bigint>; recentPubXor: bigint;
@@ -252,14 +252,21 @@ registerLocalCacheInvalidator((scope) => {
   if (matchesCacheScope(scope, ["lists", "reports"])) { dirtySeq++; corpusDirty = true; }
 });
 
+function closeReader(db: DatabaseSync | null, readerPath?: string) {
+  try { db?.close(); } catch { /* already closed */ }
+  if (readerPath) {
+    try { rmSync(readerPath, { force: true }); } catch { /* pruneOrphanTempFiles retries later */ }
+  }
+}
+
 function acquireHandle(h: DiskCorpus): DiskCorpus { h.refCount++; return h; }
 function releaseHandle(h: DiskCorpus): void {
-  if (--h.refCount <= 0 && h.closing) { h.refCount = 0; try { h.db.close(); } catch { /* already closed */ } }
+  if (--h.refCount === 0 && h.closing) closeReader(h.db, h.readerPath);
 }
 function closeHandle(h: IndexSnapshot | null) {
   if (!h || h.closing) return;
   h.closing = true;
-  if (h.refCount <= 0) { try { h.db.close(); } catch { /* already closed */ } }
+  if (h.refCount === 0) closeReader(h.db, h.readerPath);
 }
 
 export function closeSearchIndex(): void { closeHandle(active); active = null; }
@@ -368,20 +375,31 @@ function loadCorpus(snapshot: IndexSnapshot): DiskCorpus {
   }
 }
 
-function openReadOnlyDiskFile(filePath: string): IndexSnapshot | null {
+type DiskUsage = "reader" | "metadata";
+
+function openReadOnlyDiskFile(filePath: string, usage: DiskUsage = "reader"): IndexSnapshot | null {
   let st;
   try { st = statSync(filePath); } catch { return null; }
   if (!st.isFile()) return null;
   let db: DatabaseSync | null = null;
+  let readerPath: string | undefined;
   try {
-    db = new DatabaseSync(filePath, { readOnly: true });
-    // Keep per-process SQLite cache tiny (2 MiB); OS page cache shares the file across processes.
+    // Windows SQLite readers prevent replacing an open file. Keep one private copy
+    // per live corpus, never per query. Metadata probes close before any await.
+    if (process.platform === "win32" && usage === "reader") {
+      const copy = path.join(path.dirname(filePath), `.build.reader.${process.pid}.${randomBytes(8).toString("hex")}.sqlite`);
+      copyFileSync(filePath, copy, constants.COPYFILE_EXCL);
+      readerPath = copy;
+    }
+    db = new DatabaseSync(readerPath ?? filePath, { readOnly: true });
+    // Keep the per-process SQLite cache tiny (2 MiB).
     db.exec("PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;");
     const handle = openSnapshot(db, filePath, st.ino);
-    if (!handle) { db.close(); return null; }
+    if (!handle) { closeReader(db, readerPath); return null; }
+    if (readerPath) handle.readerPath = readerPath;
     return handle;
   } catch {
-    try { db?.close(); } catch { /* ignore */ }
+    closeReader(db, readerPath);
     return null;
   }
 }
@@ -583,8 +601,8 @@ async function queryWatermarks(tx: Db, windowSince: Date, pubAfter?: Date, enAft
   return wm!;
 }
 
-async function buildSqliteFromTx(tx: Db, snap: string, dbNow: Date, persistToDisk: boolean): Promise<IndexSnapshot> {
-  const dir = persistToDisk ? searchIndexDir() : null;
+async function buildSqliteFromTx(tx: Db, snap: string, dbNow: Date, usage: DiskUsage | "memory"): Promise<IndexSnapshot> {
+  const dir = usage === "memory" ? null : searchIndexDir();
   const tmpPath = dir ? path.join(dir, `.build.${process.pid}.${randomBytes(6).toString("hex")}.sqlite`) : null;
   if (dir) mkdirSync(dir, { recursive: true });
   const writer = new SqliteIndexWriter(tmpPath);
@@ -672,14 +690,14 @@ async function buildSqliteFromTx(tx: Db, snap: string, dbNow: Date, persistToDis
       recentEnSigs: recentEnRows.map((r) => [r.zh_hash, r.row_sig]),
     });
 
-    if (tmpPath && dir) {
+    if (tmpPath && dir && usage !== "memory") {
       writer.db.exec("PRAGMA journal_mode = DELETE");
       writer.db.close();
       const finalPath = currentIndexPath();
       renameSync(tmpPath, finalPath);
       diskBuildCount++;
       pruneOrphanTempFiles(dir);
-      const opened = openReadOnlyDiskFile(finalPath);
+      const opened = openReadOnlyDiskFile(finalPath, usage);
       if (!opened) throw new Error("failed to reopen newly built search index");
       return opened;
     }
@@ -814,7 +832,7 @@ async function applyPubAndPoolIds(tx: Db, c: DiskCorpus, ids: string[]) {
 const NEEDS_DISK_REBUILD = Symbol("NEEDS_DISK_REBUILD");
 
 async function rebuildInMemoryAndSwap(tx: Db, snap: string, dbNow: Date): Promise<DiskCorpus> {
-  const rebuilt = loadCorpus(await buildSqliteFromTx(tx, snap, dbNow, false));
+  const rebuilt = loadCorpus(await buildSqliteFromTx(tx, snap, dbNow, "memory"));
   closeHandle(active);
   active = rebuilt;
   return rebuilt;
@@ -831,7 +849,7 @@ async function rebuildDiskSerialized(beforeIno: number | null): Promise<{ corpus
       if (reloaded && reloaded.fileIno !== null && reloaded.fileIno !== beforeIno) return { corpus: reloaded, builtBySelf: false };
       const [snapRow] = await tx<{ snap: string; db_now: Date }[]>`
         SELECT pg_current_snapshot()::text AS snap, now() AS db_now, (SELECT 1 FROM pool_search LIMIT 1) AS probe`;
-      const rebuilt = loadCorpus(await buildSqliteFromTx(tx, snapRow!.snap, snapRow!.db_now, true));
+      const rebuilt = loadCorpus(await buildSqliteFromTx(tx, snapRow!.snap, snapRow!.db_now, "reader"));
       closeHandle(active);
       active = rebuilt;
       return { corpus: rebuilt, builtBySelf: true };
@@ -1453,44 +1471,40 @@ export async function refreshDiskSearchIndex(
   if (isEphemeralDb(sql)) return { rebuilt: false, docs: 0 };
   const deadline = Date.now() + BUILD_LOCK_MAX_WAIT_MS;
   for (;;) {
-    let existing: IndexSnapshot | null = null;
-    try {
-      const outcome = await sql.begin("isolation level repeatable read read only", async (tx) => {
-        const [lk] = await tx<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext(${buildLockKey()})) AS ok`;
-        if (!lk?.ok) return null;
-        if (!options.force) existing = openReadOnlyDiskFile(currentIndexPath());
-        const [snapRow] = await tx<{ snap: string; db_now: Date }[]>`
-          SELECT pg_current_snapshot()::text AS snap, now() AS db_now, (SELECT 1 FROM pool_search LIMIT 1) AS probe`;
-        if (existing) {
-          if (existing.snap === snapRow!.snap) return { rebuilt: false, docs: existing.pubCount };
-          const wm = await queryWatermarks(tx, existing.windowSince, existing.pubMaxAt, existing.enMaxAt);
-          const pubSame = (wm.pub_max?.toISOString() ?? "") === existing.pubMaxIso
-            && wm.rpub_n === existing.recentPubSigs.size && BigInt(wm.rpub_xor) === existing.recentPubXor;
-          const blkSame = existing.blockedArticles.size === wm.blk_n && existing.blockedXor === BigInt(wm.blk_xor);
-          const srcSame = existing.sourceCount === wm.source_n && existing.sourceXor === BigInt(wm.source_xor);
-          const enSame = !ENGLISH || ((wm.en_max?.toISOString() ?? "") === existing.enMaxIso
-            && wm.ren_n === existing.recentEnSigs.size && BigInt(wm.ren_xor) === existing.recentEnXor);
-          // Never rewrite the disk file when only unrelated tables advanced PG's snapshot.
-          if (pubSame && blkSame && srcSame && enSame) return { rebuilt: false, docs: existing.pubCount };
-          const minIntervalMs = options.minIntervalMs ?? 0;
-          const maxPending = options.maxPendingChanges ?? WORKER_PENDING_REBUILD_THRESHOLD;
-          const ageMs = (options.nowMs ?? Date.now()) - existing.builtAtMs;
-          const pendingChanges = wm.pending_pubs + (ENGLISH ? wm.pending_en : 0);
-          if (minIntervalMs > 0 && ageMs < minIntervalMs && pendingChanges < maxPending) {
-            return { rebuilt: false, docs: existing.pubCount };
-          }
+    const outcome = await sql.begin("isolation level repeatable read read only", async (tx) => {
+      const [lk] = await tx<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext(${buildLockKey()})) AS ok`;
+      if (!lk?.ok) return null;
+      const existing = options.force ? null : openReadOnlyDiskFile(currentIndexPath(), "metadata");
+      closeHandle(existing); // Only the decoded metadata is needed below.
+      const [snapRow] = await tx<{ snap: string; db_now: Date }[]>`
+        SELECT pg_current_snapshot()::text AS snap, now() AS db_now, (SELECT 1 FROM pool_search LIMIT 1) AS probe`;
+      if (existing) {
+        if (existing.snap === snapRow!.snap) return { rebuilt: false, docs: existing.pubCount };
+        const wm = await queryWatermarks(tx, existing.windowSince, existing.pubMaxAt, existing.enMaxAt);
+        const pubSame = (wm.pub_max?.toISOString() ?? "") === existing.pubMaxIso
+          && wm.rpub_n === existing.recentPubSigs.size && BigInt(wm.rpub_xor) === existing.recentPubXor;
+        const blkSame = existing.blockedArticles.size === wm.blk_n && existing.blockedXor === BigInt(wm.blk_xor);
+        const srcSame = existing.sourceCount === wm.source_n && existing.sourceXor === BigInt(wm.source_xor);
+        const enSame = !ENGLISH || ((wm.en_max?.toISOString() ?? "") === existing.enMaxIso
+          && wm.ren_n === existing.recentEnSigs.size && BigInt(wm.ren_xor) === existing.recentEnXor);
+        // Never rewrite the disk file when only unrelated tables advanced PG's snapshot.
+        if (pubSame && blkSame && srcSame && enSame) return { rebuilt: false, docs: existing.pubCount };
+        const minIntervalMs = options.minIntervalMs ?? 0;
+        const maxPending = options.maxPendingChanges ?? WORKER_PENDING_REBUILD_THRESHOLD;
+        const ageMs = (options.nowMs ?? Date.now()) - existing.builtAtMs;
+        const pendingChanges = wm.pending_pubs + (ENGLISH ? wm.pending_en : 0);
+        if (minIntervalMs > 0 && ageMs < minIntervalMs && pendingChanges < maxPending) {
+          return { rebuilt: false, docs: existing.pubCount };
         }
-        const built = await buildSqliteFromTx(tx, snapRow!.snap, snapRow!.db_now, true);
-        const docs = built.pubCount;
-        closeHandle(built);
-        return { rebuilt: true, docs };
-      });
-      if (outcome) return outcome;
-    } finally {
-      closeHandle(existing);
-    }
+      }
+      const built = await buildSqliteFromTx(tx, snapRow!.snap, snapRow!.db_now, "metadata");
+      const docs = built.pubCount;
+      closeHandle(built);
+      return { rebuilt: true, docs };
+    });
+    if (outcome) return outcome;
     if (!options.force) {
-      const cur = openReadOnlyDiskFile(currentIndexPath());
+      const cur = openReadOnlyDiskFile(currentIndexPath(), "metadata");
       const docs = cur?.pubCount ?? 0;
       closeHandle(cur);
       return { rebuilt: false, docs };
