@@ -1,17 +1,36 @@
 import { parse } from "@babel/parser";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, globSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { sourceFiles } from "./source-checks.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const code = /\.(?:tsx?|m?js)$/;
 
-/** The web alias uses Vite's extension lookup. Other workspace packages use Node's package exports. */
+// Check the source graph even when node_modules contains compiled packages instead of links.
+const workspaces: string[] = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).workspaces;
+const packages = new Map<string, { dir: string; exports: Record<string, string> }>();
+for (const file of globSync(workspaces.map(dir => dir + "/package.json"), { cwd: root })) {
+  const manifest = JSON.parse(readFileSync(path.join(root, file), "utf8"));
+  packages.set(manifest.name, { dir: path.dirname(file).split(path.sep).join("/"), exports: manifest.exports ?? {} });
+}
+
+/** The web alias uses Vite's extension lookup. Local packages export a file or a trailing wildcard. */
 export function workspaceImportPath(file: string, spec: string): string | undefined {
   if (spec.startsWith(".")) return path.posix.join(path.posix.dirname(file), spec);
   if (spec.startsWith("@aihot/web/")) return path.posix.join("apps/web/app", spec.slice("@aihot/web/".length));
-  if (spec.startsWith("@aihot/")) return path.relative(root, fileURLToPath(import.meta.resolve(spec))).split(path.sep).join("/");
+  if (!spec.startsWith("@aihot/")) return;
+  const [, name, ...parts] = spec.split("/");
+  const pkg = packages.get("@aihot/" + name);
+  const key = parts.length ? "./" + parts.join("/") : ".";
+  if (pkg) {
+    if (pkg.exports[key]) return path.posix.join(pkg.dir, pkg.exports[key]);
+    for (const [pattern, target] of Object.entries(pkg.exports)) {
+      if (pattern.endsWith("/*") && key.startsWith(pattern.slice(0, -1))) {
+        return path.posix.join(pkg.dir, target.replace("*", key.slice(pattern.length - 1)));
+      }
+    }
+  }
+  throw Error(`无法解析工作区导出：${file} → ${spec}`);
 }
 
 /** Static ES imports and re-exports load both files during initialization. A later import() does not. */
