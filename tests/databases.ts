@@ -92,7 +92,9 @@ export async function globalTeardown() {
   try {
     await dropCopies();
     for (const entry of readdirSync(tmpdir())) {
-      if (entry.startsWith(scratchPrefix(process.pid))) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true }); // a crashed file's
+      if (entry.startsWith(scratchPrefix(process.pid))) {
+        rmSync(path.join(tmpdir(), entry), { recursive: true, force: true, maxRetries: 4 });
+      }
     }
   } finally {
     await closeLocalPostgres?.();
@@ -114,6 +116,13 @@ if (process.env.NODE_TEST_CONTEXT && isMainThread) {
   const scratch = mkdtempSync(path.join(tmpdir(), scratchPrefix(process.ppid)));
   for (const dir of ["data", "tmp"]) mkdirSync(path.join(scratch, dir));
   process.env.AIHOT_DATA_DIR = path.join(scratch, "data");
-  process.env.TMPDIR = path.join(scratch, "tmp"); // os.tmpdir(): whatever the file creates goes with it
-  process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  const temp = path.join(scratch, "tmp");
+  process.env.TMPDIR = temp;
+  if (process.platform === "win32") {
+    // Windows uses TEMP/TMP. SQLite files may stay open through the exit event,
+    // so the runner removes this folder in globalTeardown after the child exits.
+    process.env.TEMP = process.env.TMP = temp;
+  } else {
+    process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  }
 }
