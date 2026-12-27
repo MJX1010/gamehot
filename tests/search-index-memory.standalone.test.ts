@@ -68,6 +68,27 @@ function accuracyTests() {
     }
   });
 
+  test("disk tags keep exact membership for text filters and entity-only hits in both sort orders", async () => {
+    const label = '游戏,"画面"\\设备';
+    const rows = [
+      { ...pub("a", "gpu"), tags: [label, "entity:芯片", "entity:芯片"] },
+      { ...pub("b", "gpu"), tags: [label + "版", "entity:芯片厂"] },
+      pub("c", "gpu"),
+    ];
+    const pool = rows.map(r => ({ article_id: r.article_id, direct: r.search_text, body: "", row_sig: "2" }));
+    const c = await createCorpusFromRowsForTest(rows.length, rows, pool);
+    try {
+      for (const tab of ["time", "relevance"] as const) {
+        const filters = { ...browse.filters, tag: label };
+        assert.deepEqual((await c.pool({ ...browse, tab, terms: ["gpu"], filters })).ids, ["a"]);
+        assert.deepEqual((await c.pool({ ...browse, tab, terms: ["absent"], entityTag: "entity:芯片" })).ids, ["a"]);
+        assert.deepEqual((await c.pool({ ...browse, tab, terms: ["gpu"], filters: { ...filters, tag: "游戏" } })).ids, []);
+      }
+    } finally {
+      c.close();
+    }
+  });
+
   test("listed substrings intersect terms, verify the report text, then apply visibility, ordering and the limit", async t => {
     resetSearchIndexForTest();
     t.after(resetSearchIndexForTest);

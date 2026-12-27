@@ -17,7 +17,7 @@ import { sql, type Db } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
 import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const DOC_ROWS2 = 1024, DOC_ROWS3 = 4096, DOC_TOTAL_ROWS = 256 + DOC_ROWS2 + DOC_ROWS3;
 const SAFETY_SYNC_MS = 60_000, MAX_DELTA_ROWS = 500;
 const WORKER_DEBOUNCE_MS = 60_000, WORKER_REFRESH_INTERVAL_MS = 15 * 60_000;
@@ -148,8 +148,11 @@ function hasWordBoundedSubstring(haystack: Buffer, { bytes, asciiAlnum }: TermCh
   return false;
 }
 
-const encodeTags = (tags: readonly string[] | null | undefined) => (tags?.length ? `\0${tags.join("\0")}\0` : "");
-const hasTag = (encoded: string, tag: string) => encoded.length > 0 && encoded.includes(`\0${tag}\0`);
+// Some node:sqlite versions truncate TEXT at the first NUL. Store tag boundaries
+// as JSON, and rebuild older snapshots whose entity lookup may already be empty.
+const encodeTags = (tags: readonly string[] | null | undefined) => JSON.stringify(tags ?? []);
+const decodeTags = (encoded: string): readonly string[] => encoded === "[]" ? [] : JSON.parse(encoded);
+const hasTag = (encoded: string, tag: string) => decodeTags(encoded).includes(tag);
 const compileTerms = (rawTerms: readonly string[]) => rawTerms.map((text) => {
   const bytes = Buffer.from(text);
   return { text, bytes, asciiAlnum: /^[a-z0-9]+$/.test(text), docRows: rowsForTerm(bytes, DOC_ROWS2, DOC_ROWS3) };
@@ -507,7 +510,9 @@ class SqliteIndexWriter {
         linkZh(r.title_zh_hash, r.slot);
         if (r.summary_zh_hash && r.summary_zh_hash !== r.title_zh_hash) linkZh(r.summary_zh_hash, r.slot);
       }
-      if (r.tags.length) for (const tag of r.tags.slice(1, -1).split("\0")) if (tag.startsWith("entity:")) insEnt.run(tag, r.slot);
+      for (const tag of decodeTags(r.tags)) {
+        if (tag.startsWith("entity:")) insEnt.run(tag, r.slot);
+      }
     }
   }
 
